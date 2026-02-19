@@ -2,26 +2,23 @@
 set -euo pipefail
 
 ###############################################################################
-# web.sh — Bitcoin transaction web visualizer
+# web.sh — Start the ChainLens Bitcoin transaction web visualizer
 #
-# Starts the web visualizer server.
-#
-# Behavior:
-#   - Reads PORT env var (default: 3000)
-#   - Prints the URL (e.g., http://127.0.0.1:3000) to stdout
-#   - Keeps running until terminated (CTRL+C / SIGTERM)
-#   - Must serve GET /api/health -> 200 { "ok": true }
-#
-# TODO: Replace the stub below with your web server start command.
+# Usage:
+#   ./web.sh           # starts on port 3000
+#   PORT=8080 ./web.sh # starts on port 8080
 ###############################################################################
 
 PORT="${PORT:-3000}"
 
-# TODO: Start your web server here, for example:
-#   exec node server.js
-#   exec python -m http.server "$PORT"
-#   exec cargo run --release -- --port "$PORT"
+# Install Flask if not already installed
+if ! python3 -c "import flask" 2>/dev/null; then
+  echo "Installing Flask..." >&2
+  python3 -m pip install flask --quiet
+fi
 
-echo "Error: Web visualizer is not yet implemented" >&2
-echo "Set up your web server to listen on port $PORT" >&2
-exit 1
+# Print URL to stdout (required by spec)
+echo "http://127.0.0.1:${PORT}"
+
+# Start the Flask server (blocks until killed)
+exec python3 web/server.py

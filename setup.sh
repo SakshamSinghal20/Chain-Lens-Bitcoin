@@ -17,4 +17,7 @@ for gz in fixtures/blocks/*.dat.gz; do
   fi
 done
 
+# Install Python dependencies
+python3 -m pip install flask --quiet
+
 echo "Setup complete"

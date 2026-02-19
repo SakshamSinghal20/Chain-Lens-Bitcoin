@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChainLens — Bitcoin Transaction Visualizer</title>
+  <meta name="description" content="Analyze and visualize Bitcoin transactions with ChainLens. Understand inputs, outputs, fees, SegWit savings, script types, timelocks, and warnings in plain English." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Header -->
+  <header class="header">
+    <div class="header-inner">
+      <div class="logo">
+        <div class="logo-icon">
+          <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="16" cy="16" r="15" stroke="url(#lg)" stroke-width="2"/>
+            <path d="M10 16 L16 10 L22 16 L16 22 Z" fill="url(#lg2)" opacity="0.9"/>
+            <path d="M13 16 L16 13 L19 16 L16 19 Z" fill="white" opacity="0.8"/>
+            <defs>
+              <linearGradient id="lg" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#f7931a"/>
+                <stop offset="1" stop-color="#ff6b35"/>
+              </linearGradient>
+              <linearGradient id="lg2" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#f7931a"/>
+                <stop offset="1" stop-color="#ffd700"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <span class="logo-text">Chain<span class="logo-accent">Lens</span></span>
+      </div>
+      <nav class="nav">
+        <a href="#" class="nav-link active" id="nav-tx" onclick="switchTab('tx')">Transaction</a>
+        <a href="#" class="nav-link" id="nav-block" onclick="switchTab('block')">Block</a>
+      </nav>
+      <div class="header-badge">Bitcoin Analyzer</div>
+    </div>
+  </header>
+
+  <!-- Main -->
+  <main class="main">
+
+    <!-- ─── TRANSACTION TAB ─────────────────────────────────────────── -->
+    <div id="tab-tx" class="tab-content active">
+
+      <!-- Hero -->
+      <section class="hero">
+        <div class="hero-glow"></div>
+        <h1 class="hero-title">Decode Any Bitcoin Transaction</h1>
+        <p class="hero-sub">Paste a fixture or raw hex below and ChainLens will explain exactly what happened — in plain English with diagrams.</p>
+      </section>
+
+      <!-- Input Card -->
+      <section class="input-section">
+        <div class="card input-card">
+          <div class="input-tabs">
+            <button class="itab active" id="itab-fixture" onclick="switchInputTab('fixture')">Fixture JSON</button>
+            <button class="itab" id="itab-raw" onclick="switchInputTab('raw')">Raw Hex + Prevouts</button>
+          </div>
+
+          <!-- Fixture JSON -->
+          <div id="input-fixture" class="input-panel active">
+            <textarea id="fixture-input" class="code-input" rows="12"
+              placeholder='Paste fixture JSON here, e.g.:
+{
+  "network": "mainnet",
+  "raw_tx": "0200000001...",
+  "prevouts": [...]
+}'></textarea>
+          </div>
+
+          <!-- Raw Hex + Prevouts -->
+          <div id="input-raw" class="input-panel" style="display:none">
+            <div class="field-group">
+              <label class="field-label">Raw TX Hex</label>
+              <input id="raw-tx-input" class="text-input" type="text" placeholder="0200000001..." />
+            </div>
+            <div class="field-group">
+              <label class="field-label">Network</label>
+              <select id="network-select" class="text-input select-input">
+                <option value="mainnet">Mainnet</option>
+                <option value="testnet">Testnet</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Prevouts (JSON array)</label>
+              <textarea id="prevouts-input" class="code-input" rows="8"
+                placeholder='[{"txid":"aabbcc...","vout":0,"value_sats":123456,"script_pubkey_hex":"76a914..."}]'></textarea>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn btn-primary" id="analyze-btn" onclick="analyzeTransaction()">
+              <span class="btn-icon">⚡</span> Analyze Transaction
+            </button>
+            <button class="btn btn-ghost" onclick="loadExample()">Load Example</button>
+          </div>
+          <div id="tx-error" class="error-box" style="display:none"></div>
+        </div>
+      </section>
+
+      <!-- Results -->
+      <div id="tx-results" style="display:none">
+
+        <!-- Story Bar -->
+        <section class="story-bar" id="story-bar"></section>
+
+        <!-- Flow Diagram -->
+        <section class="card flow-card" id="flow-card">
+          <h2 class="card-title">💸 Value Flow</h2>
+          <div class="flow-diagram" id="flow-diagram"></div>
+        </section>
+
+        <!-- Stats Grid -->
+        <section class="stats-grid" id="stats-grid"></section>
+
+        <!-- SegWit Savings -->
+        <div id="segwit-savings-section"></div>
+
+        <!-- Timelocks & RBF -->
+        <section class="card" id="timelock-card" style="display:none">
+          <h2 class="card-title">⏱ Timelocks & RBF</h2>
+          <div id="timelock-body"></div>
+        </section>
+
+        <!-- Warnings -->
+        <div id="warnings-section"></div>
+
+        <!-- Inputs -->
+        <section class="card" id="inputs-card">
+          <h2 class="card-title">📥 Inputs <span class="count-badge" id="inputs-count"></span></h2>
+          <div id="inputs-body"></div>
+        </section>
+
+        <!-- Outputs -->
+        <section class="card" id="outputs-card">
+          <h2 class="card-title">📤 Outputs <span class="count-badge" id="outputs-count"></span></h2>
+          <div id="outputs-body"></div>
+        </section>
+
+        <!-- Technical Details -->
+        <section class="card" id="tech-card">
+          <div class="tech-header" onclick="toggleTech()">
+            <h2 class="card-title">🔬 Technical Details</h2>
+            <span class="toggle-icon" id="tech-toggle">▼ Show</span>
+          </div>
+          <div id="tech-body" style="display:none"></div>
+        </section>
+
+      </div>
+    </div>
+
+    <!-- ─── BLOCK TAB ───────────────────────────────────────────────── -->
+    <div id="tab-block" class="tab-content" style="display:none">
+      <section class="hero">
+        <div class="hero-glow"></div>
+        <h1 class="hero-title">Block File Analyzer</h1>
+        <p class="hero-sub">Upload blk*.dat, rev*.dat, and xor.dat to analyze a full Bitcoin block.</p>
+      </section>
+
+      <section class="input-section">
+        <div class="card input-card">
+          <div class="upload-grid">
+            <div class="upload-field">
+              <label class="field-label">blk*.dat <span class="req">required</span></label>
+              <label class="file-drop" id="drop-blk" for="blk-file">
+                <span class="drop-icon">📦</span>
+                <span class="drop-text" id="blk-name">Drop or click to select blk*.dat</span>
+                <input type="file" id="blk-file" hidden accept=".dat" onchange="updateFileName('blk-file','blk-name')"/>
+              </label>
+            </div>
+            <div class="upload-field">
+              <label class="field-label">rev*.dat <span class="opt">optional</span></label>
+              <label class="file-drop" for="rev-file">
+                <span class="drop-icon">↩️</span>
+                <span class="drop-text" id="rev-name">Drop or click to select rev*.dat</span>
+                <input type="file" id="rev-file" hidden accept=".dat" onchange="updateFileName('rev-file','rev-name')"/>
+              </label>
+            </div>
+            <div class="upload-field">
+              <label class="field-label">xor.dat <span class="opt">optional</span></label>
+              <label class="file-drop" for="xor-file">
+                <span class="drop-icon">🔑</span>
+                <span class="drop-text" id="xor-name">Drop or click to select xor.dat</span>
+                <input type="file" id="xor-file" hidden accept=".dat" onchange="updateFileName('xor-file','xor-name')"/>
+              </label>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" onclick="analyzeBlock()">
+              <span class="btn-icon">⛏</span> Analyze Block
+            </button>
+          </div>
+          <div id="block-error" class="error-box" style="display:none"></div>
+        </div>
+      </section>
+
+      <div id="block-results" style="display:none"></div>
+    </div>
+
+  </main>
+
+  <!-- Tooltip -->
+  <div id="tooltip" class="tooltip" style="display:none"></div>
+
+  <!-- Loading overlay -->
+  <div id="loading" class="loading-overlay" style="display:none">
+    <div class="spinner"></div>
+    <span>Analyzing...</span>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
