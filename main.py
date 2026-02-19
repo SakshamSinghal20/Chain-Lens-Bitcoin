@@ -22,10 +22,10 @@ def _fatal(code: str, message: str) -> NoReturn:
     sys.exit(1)
 
 
-def _write_json(path: str, data: dict) -> None:
+def _write_json(path: str, data: dict, indent: int | None = 2) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=indent, ensure_ascii=False)
 
 
 def _run_transaction_mode(fixture_path: str) -> None:
@@ -105,13 +105,13 @@ def _run_block_mode(args: list[str]) -> None:
         print(json.dumps(results[0], indent=2))
         sys.exit(1)
 
-    # Write one output file per block
+    # Write one output file per block (no indent for speed with large blocks)
     os.makedirs("out", exist_ok=True)
     for block_result in results:
         if not block_result.get("ok", False):
             # Partial error — write it out but continue
             error_out = os.path.join("out", "block_error.json")
-            _write_json(error_out, block_result)
+            _write_json(error_out, block_result, indent=None)
             continue
 
         # Extract block hash from nested header
@@ -121,7 +121,7 @@ def _run_block_mode(args: list[str]) -> None:
             _fatal("MISSING_BLOCK_HASH", "Engine result missing 'block_header.block_hash'")
 
         out_path = os.path.join("out", f"{block_hash}.json")
-        _write_json(out_path, block_result)
+        _write_json(out_path, block_result, indent=None)
 
     # Block mode: no stdout output
 

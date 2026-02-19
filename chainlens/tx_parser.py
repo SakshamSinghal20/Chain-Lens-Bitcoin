@@ -6,6 +6,7 @@ Supports both legacy and SegWit (BIP141) transaction formats.
 Returns a Transaction dataclass with all fields needed for analysis.
 """
 from __future__ import annotations
+import struct
 from dataclasses import dataclass, field
 from .errors import ChainLensError
 from .utils import hex_to_bytes, ByteReader
@@ -41,10 +42,16 @@ class Transaction:
     raw_legacy: bytes   # non-witness serialization (for txid)
     raw_full: bytes     # full serialization including witness (for wtxid)
 
+    # Cached hashes
+    _txid_cache: bytes = field(default=None, repr=False, compare=False)
+    _wtxid_cache: bytes = field(default=None, repr=False, compare=False)
+
     @property
     def txid(self) -> bytes:
         """txid = double_sha256 of the legacy (non-witness) serialization."""
-        return double_sha256(self.raw_legacy)
+        if self._txid_cache is None:
+            self._txid_cache = double_sha256(self.raw_legacy)
+        return self._txid_cache
 
     @property
     def wtxid(self) -> bytes:
@@ -52,7 +59,9 @@ class Transaction:
         wtxid = double_sha256 of the full serialization.
         For non-segwit transactions, wtxid == txid.
         """
-        return double_sha256(self.raw_full)
+        if self._wtxid_cache is None:
+            self._wtxid_cache = double_sha256(self.raw_full)
+        return self._wtxid_cache
 
 
 # ── Parser ────────────────────────────────────────────────────────────────────
@@ -81,6 +90,7 @@ def parse_transaction_bytes(raw_bytes: bytes) -> Transaction:
     # Segwit:     [version][0x00][0x01][varint input count]...
     marker = r.peek(1)[0]
     is_segwit = False
+    marker_flag_pos = r.pos  # Position after version
     if marker == 0x00:
         # Consume marker + flag
         flag_bytes = r.read(2)
@@ -90,6 +100,9 @@ def parse_transaction_bytes(raw_bytes: bytes) -> Transaction:
                 f"SegWit marker found (0x00) but flag byte is 0x{flag_bytes[1]:02x}, expected 0x01",
             )
         is_segwit = True
+
+    # Record position of inputs start (for legacy serialization extraction)
+    inputs_start = r.pos
 
     # ── Inputs ────────────────────────────────────────────────────────────────
     input_count = r.read_varint()
@@ -113,6 +126,9 @@ def parse_transaction_bytes(raw_bytes: bytes) -> Transaction:
         script_pubkey = r.read_bytes_with_varint_prefix()
         outputs.append(TxOutput(value=value, script_pubkey=script_pubkey))
 
+    # Record position after outputs (before witness data)
+    after_outputs_pos = r.pos
+
     # ── Witness data ──────────────────────────────────────────────────────────
     if is_segwit:
         for inp in inputs:
@@ -129,8 +145,18 @@ def parse_transaction_bytes(raw_bytes: bytes) -> Transaction:
         pass
 
     # ── Build raw_legacy (for txid) ───────────────────────────────────────────
-    # Reconstruct the non-witness serialization deterministically
-    raw_legacy = _serialize_legacy(version, inputs, outputs, locktime)
+    if is_segwit:
+        # Optimized: extract legacy bytes by slicing, avoiding re-serialization
+        # Legacy format: [version 4 bytes] + [inputs + outputs] + [locktime 4 bytes]
+        # The inputs+outputs portion is the same bytes in both serializations,
+        # just without the marker/flag and witness data.
+        version_bytes = raw_bytes[:4]
+        inputs_outputs_bytes = raw_bytes[inputs_start:after_outputs_pos]
+        locktime_bytes = raw_bytes[-4:]  # Last 4 bytes
+        raw_legacy = version_bytes + inputs_outputs_bytes + locktime_bytes
+    else:
+        # For non-segwit, the raw bytes ARE the legacy serialization
+        raw_legacy = raw_bytes
     raw_full = raw_bytes  # caller-supplied bytes are the wtxid source
 
     return Transaction(
@@ -142,37 +168,3 @@ def parse_transaction_bytes(raw_bytes: bytes) -> Transaction:
         raw_legacy=raw_legacy,
         raw_full=raw_full,
     )
-
-
-# ── Re-serialization helper (for txid) ────────────────────────────────────────
-
-def _serialize_legacy(
-    version: int,
-    inputs: list[TxInput],
-    outputs: list[TxOutput],
-    locktime: int,
-) -> bytes:
-    """Produce the non-witness (legacy) serialization."""
-    from .varint import encode_varint
-
-    parts: list[bytes] = []
-    parts.append(version.to_bytes(4, "little", signed=True))
-
-    # Inputs
-    parts.append(encode_varint(len(inputs)))
-    for inp in inputs:
-        parts.append(inp.txid)
-        parts.append(inp.vout.to_bytes(4, "little"))
-        parts.append(encode_varint(len(inp.script_sig)))
-        parts.append(inp.script_sig)
-        parts.append(inp.sequence.to_bytes(4, "little"))
-
-    # Outputs
-    parts.append(encode_varint(len(outputs)))
-    for out in outputs:
-        parts.append(out.value.to_bytes(8, "little", signed=True))
-        parts.append(encode_varint(len(out.script_pubkey)))
-        parts.append(out.script_pubkey)
-
-    parts.append(locktime.to_bytes(4, "little"))
-    return b"".join(parts)

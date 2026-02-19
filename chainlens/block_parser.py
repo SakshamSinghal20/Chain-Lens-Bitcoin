@@ -18,10 +18,11 @@ Block header layout (80 bytes):
 
 XOR obfuscation:
   Bitcoin Core 24+ obfuscates blk*.dat and rev*.dat with a per-datadir XOR key.
-  The key is stored in xor.dat (1–8 bytes). Each byte of the file is XORed
+  The key is stored in xor.dat (1-8 bytes). Each byte of the file is XORed
   with the corresponding byte of the key (cycling).
 """
 from __future__ import annotations
+import struct
 from dataclasses import dataclass, field
 from .errors import ChainLensError
 from .utils import ByteReader
@@ -46,12 +47,35 @@ def _load_xor_key(xor_path: str) -> bytes:
         raise ChainLensError("FILE_NOT_FOUND", f"Cannot read xor.dat: {e}") from e
 
 
-def _xor_decode(data: bytes, key: bytes) -> bytes:
-    """XOR each byte of data against the cycling key."""
-    if all(b == 0 for b in key):
-        return data  # no-op for all-zero key
+def _xor_decode_fast(data: bytes, key: bytes) -> bytes:
+    """Ultra-fast XOR decode using int operations on large chunks."""
+    if not key or all(b == 0 for b in key):
+        return data
     key_len = len(key)
-    return bytes(b ^ key[i % key_len] for i, b in enumerate(data))
+    if key_len == 0:
+        return data
+
+    data_len = len(data)
+    result = bytearray(data)
+    # Extend key to cover the data
+    extended_key = bytearray(key * ((data_len // key_len) + 1))
+
+    # Process in 8-byte chunks using struct for speed
+    chunk_count = data_len // 8
+    remainder = data_len % 8
+
+    for i in range(chunk_count):
+        offset = i * 8
+        d_val = struct.unpack_from('<Q', result, offset)[0]
+        k_val = struct.unpack_from('<Q', extended_key, offset)[0]
+        struct.pack_into('<Q', result, offset, d_val ^ k_val)
+
+    # Handle remaining bytes
+    base = chunk_count * 8
+    for i in range(remainder):
+        result[base + i] ^= extended_key[base + i]
+
+    return bytes(result)
 
 
 # ── Block data structures ─────────────────────────────────────────────────────
@@ -66,10 +90,14 @@ class BlockHeader:
     nonce: int
     raw: bytes              # 80 raw bytes (needed for block hash)
 
+    _hash_cache: bytes = field(default=None, repr=False, compare=False)
+
     @property
     def block_hash(self) -> bytes:
         """double_sha256 of the 80-byte header (internal order)."""
-        return double_sha256(self.raw)
+        if self._hash_cache is None:
+            self._hash_cache = double_sha256(self.raw)
+        return self._hash_cache
 
     def to_dict(self) -> dict:
         return {
@@ -102,15 +130,13 @@ class ParsedBlock:
 
 def _parse_block_header(r: ByteReader) -> BlockHeader:
     """Parse an 80-byte block header."""
-    start = r.pos
     raw = r.read(80)
-    hr = ByteReader(raw, "block_header")
-    version          = hr.read_i32_le()
-    prev_block_hash  = hr.read(32)
-    merkle_root      = hr.read(32)
-    timestamp        = hr.read_u32_le()
-    bits             = hr.read_u32_le()
-    nonce            = hr.read_u32_le()
+    version = struct.unpack_from('<i', raw, 0)[0]
+    prev_block_hash = raw[4:36]
+    merkle_root = raw[36:68]
+    timestamp = struct.unpack_from('<I', raw, 68)[0]
+    bits = struct.unpack_from('<I', raw, 72)[0]
+    nonce = struct.unpack_from('<I', raw, 76)[0]
     return BlockHeader(version, prev_block_hash, merkle_root, timestamp, bits, nonce, raw)
 
 
@@ -133,7 +159,7 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
     except OSError as e:
         raise ChainLensError("FILE_NOT_FOUND", f"Cannot read blk file: {e}") from e
 
-    data = _xor_decode(raw, xor_key)
+    data = _xor_decode_fast(raw, xor_key)
     r = ByteReader(data, "blk_file")
 
     blocks: list[ParsedBlock] = []
@@ -144,11 +170,10 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
             break
 
         # Peek at magic
-        magic_bytes = r.peek(4)
-        magic = int.from_bytes(magic_bytes, "little")
+        magic = struct.unpack_from('<I', r.peek(4), 0)[0]
         if magic == 0:
             # Zero padding — skip 1 byte and try again
-            r.read(1)
+            r.skip(1)
             continue
 
         if magic != MAINNET_MAGIC:
@@ -157,7 +182,7 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
                 f"Unexpected magic number: 0x{magic:08x} at offset {r.pos} (expected 0x{MAINNET_MAGIC:08x})",
             )
 
-        r.read(4)  # consume magic
+        r.skip(4)  # consume magic
         block_size = r.read_u32_le()
 
         if r.remaining < block_size:
@@ -187,7 +212,9 @@ def _parse_single_block(r: ByteReader) -> ParsedBlock:
     transactions: list[Transaction] = []
 
     for _ in range(tx_count):
-        tx = _parse_tx_from_reader(r)
+        # Capture start position, then parse transaction directly from slice
+        start = r.pos
+        tx = _skip_and_parse_tx(r)
         transactions.append(tx)
 
     # Compute merkle root from transaction txids
@@ -201,39 +228,39 @@ def _parse_single_block(r: ByteReader) -> ParsedBlock:
     )
 
 
-def _parse_tx_from_reader(r: ByteReader) -> Transaction:
+def _skip_and_parse_tx(r: ByteReader) -> Transaction:
     """
-    Parse a single transaction from the ByteReader in-place.
-    We manually consume the bytes rather than slicing upfront because
-    we don't know the tx length ahead of time.
+    Parse a single transaction directly from the ByteReader.
+    Instead of skipping then re-parsing, we capture the start position,
+    skip to find the end, then parse the captured slice once.
     """
     start = r.snapshot()
 
     # Version
-    r.read(4)
+    r.skip(4)
 
     # SegWit detection
     peek = r.peek(1)[0]
     is_segwit = False
     if peek == 0x00:
-        r.read(2)  # marker + flag
+        r.skip(2)  # marker + flag
         is_segwit = True
 
     # Inputs
     in_count = r.read_varint()
     for _ in range(in_count):
-        r.read(32)  # txid
-        r.read(4)   # vout
+        r.skip(32)  # txid
+        r.skip(4)   # vout
         ss_len = r.read_varint()
-        r.read(ss_len)  # script_sig
-        r.read(4)   # sequence
+        r.skip(ss_len)  # script_sig
+        r.skip(4)   # sequence
 
     # Outputs
     out_count = r.read_varint()
     for _ in range(out_count):
-        r.read(8)   # value
+        r.skip(8)   # value
         spk_len = r.read_varint()
-        r.read(spk_len)  # script_pubkey
+        r.skip(spk_len)  # script_pubkey
 
     # Witness
     if is_segwit:
@@ -241,10 +268,10 @@ def _parse_tx_from_reader(r: ByteReader) -> Transaction:
             item_count = r.read_varint()
             for _ in range(item_count):
                 item_len = r.read_varint()
-                r.read(item_len)
+                r.skip(item_len)
 
     # Locktime
-    r.read(4)
+    r.skip(4)
 
     # Now parse the slice we just consumed
     raw_tx = r.slice_from(start)

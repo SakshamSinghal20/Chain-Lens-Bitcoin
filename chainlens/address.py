@@ -95,10 +95,12 @@ def _hrp_for_network(network: str) -> str:
     return "bc" if network == "mainnet" else "tb"
 
 
-def script_to_address(script: bytes, network: str = "mainnet") -> Optional[str]:
-    """Convert a scriptPubKey to an address string, or None if not addressable."""
-    from .classify import classify_output_script
-    cls = classify_output_script(script)
+def address_from_classification(cls, network: str = "mainnet") -> Optional[str]:
+    """Generate an address from an already-classified script.
+    
+    This avoids re-classifying the script when the caller already has
+    the ScriptClassification object.
+    """
     hrp = _hrp_for_network(network)
 
     if cls.script_type == "p2pkh" and cls.payload:
@@ -112,3 +114,10 @@ def script_to_address(script: bytes, network: str = "mainnet") -> Optional[str]:
     elif cls.script_type == "p2tr" and cls.payload:
         return bech32_encode(hrp, 1, cls.payload)
     return None
+
+
+def script_to_address(script: bytes, network: str = "mainnet") -> Optional[str]:
+    """Convert a scriptPubKey to an address string, or None if not addressable."""
+    from .classify import classify_output_script
+    cls = classify_output_script(script)
+    return address_from_classification(cls, network)
