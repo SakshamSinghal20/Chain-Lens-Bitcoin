@@ -187,9 +187,6 @@ def _parse_single_block(r: ByteReader) -> ParsedBlock:
     transactions: list[Transaction] = []
 
     for _ in range(tx_count):
-        # We need to know how many bytes each tx occupies.
-        # Parse it by consuming bytes from the reader.
-        tx_start = r.pos
         tx = _parse_tx_from_reader(r)
         transactions.append(tx)
 

@@ -219,12 +219,12 @@ def parse_undo_block(raw_segment: bytes) -> UndoBlock:
                 if height > 0:
                     _n_version = r.read_varint()
 
-                # Compressed scriptPubKey
-                script_bytes = _decompress_script(r)
-
-                # Compressed amount → satoshis
+                # Compressed amount → satoshis (Bitcoin Core writes amount before script)
                 compressed_val = r.read_varint()
                 value_sats = _decompress_amount(compressed_val)
+
+                # Compressed scriptPubKey
+                script_bytes = _decompress_script(r)
 
                 prevouts.append(UndoPrevout(
                     value_sats=value_sats,
