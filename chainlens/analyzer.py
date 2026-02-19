@@ -362,9 +362,12 @@ def _build_coinbase_tx_report(tx: Transaction) -> dict:
             "script_sig_hex": inp.script_sig.hex(),
             "script_asm": disassemble(inp.script_sig),
             "witness": [w_item.hex() for w_item in inp.witness],
-            "script_type": "coinbase",
+            "script_type": "unknown",
             "address": None,
-            "prevout": None,
+            "prevout": {
+                "value_sats": 0,
+                "script_pubkey_hex": "",
+            },
             "relative_timelock": rel_locks[i],
         })
 
