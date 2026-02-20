@@ -12,6 +12,22 @@ import os
 import sys
 from typing import NoReturn
 
+# Use orjson for significantly faster serialization if available
+try:
+    import orjson as _orjson
+    def _json_dumps_bytes(obj: dict) -> bytes:
+        return _orjson.dumps(obj)
+    def _json_dumps_str(obj: dict, indent: bool = False) -> str:
+        if indent:
+            return _orjson.dumps(obj, option=_orjson.OPT_INDENT_2).decode()
+        return _orjson.dumps(obj).decode()
+except ImportError:
+    _orjson = None
+    def _json_dumps_bytes(obj: dict) -> bytes:
+        return json.dumps(obj, ensure_ascii=False).encode()
+    def _json_dumps_str(obj: dict, indent: bool = False) -> str:
+        return json.dumps(obj, indent=2 if indent else None, ensure_ascii=False)
+
 
 def _error_dict(code: str, message: str) -> dict:
     return {"ok": False, "error": {"code": code, "message": message}}
@@ -24,8 +40,14 @@ def _fatal(code: str, message: str) -> NoReturn:
 
 def _write_json(path: str, data: dict, indent: int | None = 2) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=indent, ensure_ascii=False)
+    # Use fast binary write when orjson is available
+    if _orjson is not None:
+        raw = _orjson.dumps(data, option=_orjson.OPT_INDENT_2 if indent else None)
+        with open(path, "wb") as f:
+            f.write(raw)
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent, ensure_ascii=False)
 
 
 def _run_transaction_mode(fixture_path: str) -> None:
@@ -74,7 +96,7 @@ def _run_transaction_mode(fixture_path: str) -> None:
     _write_json(out_path, result)
 
     # Print full result to stdout
-    print(json.dumps(result, indent=2))
+    print(_json_dumps_str(result, indent=True))
 
 
 def _run_block_mode(args: list[str]) -> None:

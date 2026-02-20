@@ -4,7 +4,20 @@ t0 = time.time()
 from chainlens.block_parser import _load_xor_key, parse_block_file
 from chainlens.undo_parser import load_undo_file, parse_undo_block
 from chainlens.analyzer import _build_block_report
-import json, os
+import os
+
+try:
+    import orjson
+    def dump_json(obj, f):
+        f.write(orjson.dumps(obj))
+    open_mode = 'wb'
+    print("Using orjson for serialization")
+except ImportError:
+    import json
+    def dump_json(obj, f):
+        json.dump(obj, f, ensure_ascii=False)
+    open_mode = 'w'
+    print("Using stdlib json for serialization")
 
 xor_key = _load_xor_key('fixtures/blocks/xor.dat')
 
@@ -36,8 +49,8 @@ os.makedirs('out', exist_ok=True)
 for r in results:
     block_hash = r.get('block_header',{}).get('block_hash','unknown')
     path = os.path.join('out', f'{block_hash}.json')
-    with open(path, 'w') as f:
-        json.dump(r, f, ensure_ascii=False)
+    with open(path, open_mode) as f:
+        dump_json(r, f)
 t5 = time.time()
 print(f"Write JSON: {t5-t4:.2f}s")
 

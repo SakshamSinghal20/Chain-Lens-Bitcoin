@@ -9,7 +9,15 @@ Algorithm:
   4. Repeat until single hash remains — that is the merkle root.
 """
 from __future__ import annotations
-from .hash import double_sha256
+import hashlib
+
+# Cache sha256 constructor for hot-path performance
+_sha256 = hashlib.sha256
+
+
+def _dsha256(data: bytes) -> bytes:
+    """Inline double SHA256 — avoids function-call overhead vs. importing double_sha256."""
+    return _sha256(_sha256(data).digest()).digest()
 
 
 def compute_merkle_root(txids: list[bytes]) -> bytes:
@@ -22,24 +30,24 @@ def compute_merkle_root(txids: list[bytes]) -> bytes:
     Returns:
         32-byte merkle root in internal byte order.
     """
-    if not txids:
+    n = len(txids)
+    if n == 0:
         return b"\x00" * 32
-
-    if len(txids) == 1:
+    if n == 1:
         return txids[0]
 
+    # Work with a mutable list; join pairs using bytes concatenation
     level = list(txids)
 
     while len(level) > 1:
         # Duplicate last element if odd count (Bitcoin standard)
-        if len(level) % 2 == 1:
+        if len(level) & 1:
             level.append(level[-1])
 
-        next_level: list[bytes] = []
-        for i in range(0, len(level), 2):
-            combined = level[i] + level[i + 1]
-            next_level.append(double_sha256(combined))
-
+        next_level = [
+            _dsha256(level[i] + level[i + 1])
+            for i in range(0, len(level), 2)
+        ]
         level = next_level
 
     return level[0]
