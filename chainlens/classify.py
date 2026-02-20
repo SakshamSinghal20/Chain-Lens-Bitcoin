@@ -37,7 +37,12 @@ class ScriptClassification:
 #
 #  OP_RETURN: 6a ...
 
-@lru_cache(maxsize=16384)
+# Pre-create singletons for common non-payload results
+_CLS_OP_RETURN = ScriptClassification("op_return", None)
+_CLS_UNKNOWN = ScriptClassification("unknown", None)
+
+
+@lru_cache(maxsize=65536)
 def classify_output_script(script: bytes) -> ScriptClassification:
     """Classify a scriptPubKey and return its type + payload.
     
@@ -69,9 +74,9 @@ def classify_output_script(script: bytes) -> ScriptClassification:
 
     # OP_RETURN: 6a ...
     if n >= 1 and script[0] == 0x6a:
-        return ScriptClassification("op_return", None)
+        return _CLS_OP_RETURN
 
-    return ScriptClassification("unknown", None)
+    return _CLS_UNKNOWN
 
 
 # ── Input spend-type classification ───────────────────────────────────────────

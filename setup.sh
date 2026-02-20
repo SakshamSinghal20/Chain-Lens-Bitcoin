@@ -18,6 +18,6 @@ for gz in fixtures/blocks/*.dat.gz; do
 done
 
 # Install Python dependencies
-python3 -m pip install flask --quiet
+python3 -m pip install flask orjson --quiet
 
 echo "Setup complete"

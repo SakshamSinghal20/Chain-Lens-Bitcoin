@@ -4,17 +4,9 @@ BIP141 transaction weight and vbytes calculation.
 
 Weight formula:
   weight = (non_witness_bytes * 4) + witness_bytes
-
-  non_witness_bytes = everything except:
-    - the segwit marker/flag bytes (2 bytes)
-    - all witness data (item counts + lengths + data)
-
-  witness_bytes = 2 (marker+flag) + sum of all witness stack serialization
-
   vbytes = ceil(weight / 4)
 """
 from __future__ import annotations
-import math
 from dataclasses import dataclass
 from .tx_parser import Transaction
 
@@ -28,61 +20,36 @@ class WeightInfo:
     non_witness_bytes: int  # bytes NOT in witness section
 
 
-def _varint_len(n: int) -> int:
-    """Inline varint size in bytes — avoids encode_varint overhead."""
-    if n < 0xFD:
-        return 1
-    elif n <= 0xFFFF:
-        return 3
-    elif n <= 0xFFFFFFFF:
-        return 5
-    return 9
-
-
 def compute_weight(tx: Transaction) -> WeightInfo:
     """
     Compute BIP141 weight for a transaction.
-
-    For legacy transactions, weight = size * 4.
-    For segwit transactions, witness data is discounted to 1 wu/byte.
+    Uses raw serialization sizes for maximum speed.
     """
-    # Full serialized size
     full_size = len(tx.raw_full)
 
     if not tx.is_segwit:
-        return WeightInfo(
-            size_bytes=full_size,
-            weight=full_size * 4,
-            vbytes=full_size,
-            witness_bytes=0,
-            non_witness_bytes=full_size,
-        )
+        w4 = full_size * 4
+        return WeightInfo(full_size, w4, full_size, 0, full_size)
 
-    # Witness bytes = 2 (marker+flag) + all witness stack serializations
-    witness_bytes = 2  # marker (0x00) + flag (0x01)
-    _vl = _varint_len  # cache local
-    for inp in tx.inputs:
-        items = inp.witness
-        n_items = len(items)
-        # varint: number of witness items
-        witness_bytes += _vl(n_items)
-        if n_items:
-            for item in items:
-                item_len = len(item)
-                # varint: item length + item data
-                witness_bytes += _vl(item_len) + item_len
+    # For segwit: witness_bytes = full_size - legacy_size
+    # This avoids iterating witness items entirely!
+    legacy_size = len(tx.raw_legacy)
+    # raw_legacy = version(4) + inputs+outputs + locktime(4)
+    # raw_full   = version(4) + marker(1) + flag(1) + inputs+outputs + witness + locktime(4)
+    # So witness_bytes (including marker+flag) = full_size - legacy_size + marker+flag offset
+    # Actually: raw_legacy = raw_full minus (marker+flag + witness_data)
+    # So: witness_bytes = full_size - legacy_size
+    # Wait — raw_legacy = version(4) + io_bytes + locktime(4)
+    # raw_full = version(4) + marker(1) + flag(1) + io_bytes + witness_data + locktime(4)
+    # So full_size - legacy_size = 2 (marker+flag) + len(witness_data)
+    # That's exactly witness_bytes!
+    witness_bytes = full_size - legacy_size
 
-    non_witness_bytes = full_size - witness_bytes
+    non_witness_bytes = legacy_size
     weight = non_witness_bytes * 4 + witness_bytes
-    vbytes = (weight + 3) >> 2  # ceil(weight/4) via bit shift
+    vbytes = (weight + 3) >> 2
 
-    return WeightInfo(
-        size_bytes=full_size,
-        weight=weight,
-        vbytes=vbytes,
-        witness_bytes=witness_bytes,
-        non_witness_bytes=non_witness_bytes,
-    )
+    return WeightInfo(full_size, weight, vbytes, witness_bytes, non_witness_bytes)
 
 
 def compute_segwit_savings(w: WeightInfo) -> dict:
