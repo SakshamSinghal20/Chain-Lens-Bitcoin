@@ -28,10 +28,20 @@ from .errors import ChainLensError
 from .utils import ByteReader
 from .hash import double_sha256
 from .merkle import compute_merkle_root
-from .tx_parser import parse_transaction_bytes, Transaction
+from .tx_parser import TxInput, TxOutput, Transaction
 
 
 MAINNET_MAGIC = 0xD9B4BEF9  # stored as little-endian in the file
+
+# Pre-compiled struct formats
+_STRUCT_I  = struct.Struct('<i')
+_STRUCT_I_unpack_from = _STRUCT_I.unpack_from
+_STRUCT_I4 = struct.Struct('<I')
+_STRUCT_I4_unpack_from = _STRUCT_I4.unpack_from
+_STRUCT_I8 = struct.Struct('<Q')
+_STRUCT_I8_unpack_from = _STRUCT_I8.unpack_from
+_STRUCT_q  = struct.Struct('<q')
+_STRUCT_q_unpack_from = _STRUCT_q.unpack_from
 
 # ── XOR helpers ───────────────────────────────────────────────────────────────
 
@@ -48,34 +58,40 @@ def _load_xor_key(xor_path: str) -> bytes:
 
 
 def _xor_decode_fast(data: bytes, key: bytes) -> bytes:
-    """Ultra-fast XOR decode using int operations on large chunks."""
+    """Fast XOR decode using numpy (if available) or bytearray chunk XOR."""
     if not key or all(b == 0 for b in key):
         return data
     key_len = len(key)
-    if key_len == 0:
+    data_len = len(data)
+    if data_len == 0:
         return data
 
-    data_len = len(data)
-    result = bytearray(data)
-    # Extend key to cover the data
-    extended_key = bytearray(key * ((data_len // key_len) + 1))
+    try:
+        import numpy as np
+        # Build a tiled key array and XOR with data — vectorized C-speed
+        arr = np.frombuffer(data, dtype=np.uint8)
+        k = np.frombuffer(key * ((data_len // key_len) + 1), dtype=np.uint8)[:data_len]
+        return (arr ^ k).tobytes()
+    except ImportError:
+        pass
 
-    # Process in 8-byte chunks using struct for speed
-    chunk_count = data_len // 8
-    remainder = data_len % 8
-
-    for i in range(chunk_count):
-        offset = i * 8
-        d_val = struct.unpack_from('<Q', result, offset)[0]
-        k_val = struct.unpack_from('<Q', extended_key, offset)[0]
-        struct.pack_into('<Q', result, offset, d_val ^ k_val)
-
-    # Handle remaining bytes
-    base = chunk_count * 8
-    for i in range(remainder):
-        result[base + i] ^= extended_key[base + i]
-
-    return bytes(result)
+    # Fallback: use bytearray XOR via a trick that avoids Python loops.
+    # Python's bytes doesn't have __xor__, but we can use a memoryview XOR
+    # via int-based chunking for blocks of 8 bytes.
+    full_key = (key * ((data_len // key_len) + 1))[:data_len]
+    # Use bytearray with in-place XOR via int arithmetic for speed
+    ba = bytearray(data)
+    fk = bytearray(full_key)
+    # XOR 8 bytes at a time using int arithmetic (much faster than byte-by-byte)
+    i = 0
+    while i + 8 <= data_len:
+        chunk = int.from_bytes(ba[i:i+8], 'little') ^ int.from_bytes(fk[i:i+8], 'little')
+        ba[i:i+8] = chunk.to_bytes(8, 'little')
+        i += 8
+    while i < data_len:
+        ba[i] ^= fk[i]
+        i += 1
+    return bytes(ba)
 
 
 # ── Block data structures ─────────────────────────────────────────────────────
@@ -131,13 +147,127 @@ class ParsedBlock:
 def _parse_block_header(r: ByteReader) -> BlockHeader:
     """Parse an 80-byte block header."""
     raw = r.read(80)
-    version = struct.unpack_from('<i', raw, 0)[0]
+    version = _STRUCT_I_unpack_from(raw, 0)[0]
     prev_block_hash = raw[4:36]
     merkle_root = raw[36:68]
-    timestamp = struct.unpack_from('<I', raw, 68)[0]
-    bits = struct.unpack_from('<I', raw, 72)[0]
-    nonce = struct.unpack_from('<I', raw, 76)[0]
+    timestamp = _STRUCT_I4_unpack_from(raw, 68)[0]
+    bits = _STRUCT_I4_unpack_from(raw, 72)[0]
+    nonce = _STRUCT_I4_unpack_from(raw, 76)[0]
     return BlockHeader(version, prev_block_hash, merkle_root, timestamp, bits, nonce, raw)
+
+
+# ── Inline varint reader (avoids ByteReader method overhead in hot loops) ─────
+
+_STRUCT_H = struct.Struct('<H')
+_STRUCT_H_unpack_from = _STRUCT_H.unpack_from
+
+def _read_varint_inline(data: bytes, pos: int) -> tuple[int, int]:
+    """Read a varint from data at pos. Returns (value, new_pos)."""
+    first = data[pos]
+    pos += 1
+    if first < 0xFD:
+        return first, pos
+    elif first == 0xFD:
+        return _STRUCT_H_unpack_from(data, pos)[0], pos + 2
+    elif first == 0xFE:
+        return _STRUCT_I4_unpack_from(data, pos)[0], pos + 4
+    else:
+        return _STRUCT_I8_unpack_from(data, pos)[0], pos + 8
+
+
+# ── Fast single-pass transaction parser ───────────────────────────────────────
+
+def _parse_tx_fast(data: bytes, pos: int) -> tuple[Transaction, int]:
+    """
+    Parse a single transaction from raw bytes at position `pos`.
+    Single-pass: builds Transaction directly without re-parsing.
+    Returns (Transaction, end_pos).
+    """
+    start = pos
+
+    # Version (int32 LE)
+    version = _STRUCT_I_unpack_from(data, pos)[0]
+    pos += 4
+
+    # SegWit detection
+    marker = data[pos]
+    is_segwit = False
+    inputs_start = pos
+    if marker == 0x00:
+        flag = data[pos + 1]
+        if flag != 0x01:
+            raise ChainLensError(
+                "INVALID_TX",
+                f"SegWit marker found (0x00) but flag byte is 0x{flag:02x}, expected 0x01",
+            )
+        pos += 2  # skip marker + flag
+        is_segwit = True
+        inputs_start = pos
+
+    # Inputs
+    input_count, pos = _read_varint_inline(data, pos)
+    inputs: list[TxInput] = []
+    for _ in range(input_count):
+        txid = data[pos:pos + 32]
+        pos += 32
+        vout = _STRUCT_I4_unpack_from(data, pos)[0]
+        pos += 4
+        ss_len, pos = _read_varint_inline(data, pos)
+        script_sig = data[pos:pos + ss_len]
+        pos += ss_len
+        sequence = _STRUCT_I4_unpack_from(data, pos)[0]
+        pos += 4
+        inputs.append(TxInput(txid=txid, vout=vout, script_sig=script_sig,
+                               sequence=sequence, witness=[]))
+
+    # Outputs
+    output_count, pos = _read_varint_inline(data, pos)
+    outputs: list[TxOutput] = []
+    for _ in range(output_count):
+        value = _STRUCT_q_unpack_from(data, pos)[0]
+        pos += 8
+        spk_len, pos = _read_varint_inline(data, pos)
+        script_pubkey = data[pos:pos + spk_len]
+        pos += spk_len
+        outputs.append(TxOutput(value=value, script_pubkey=script_pubkey))
+
+    after_outputs_pos = pos
+
+    # Witness data
+    if is_segwit:
+        for inp in inputs:
+            item_count, pos = _read_varint_inline(data, pos)
+            witness_items = []
+            for _ in range(item_count):
+                item_len, pos = _read_varint_inline(data, pos)
+                witness_items.append(data[pos:pos + item_len])
+                pos += item_len
+            inp.witness = witness_items
+
+    # Locktime
+    locktime = _STRUCT_I4_unpack_from(data, pos)[0]
+    pos += 4
+
+    end = pos
+    raw_full = data[start:end]
+
+    # Build raw_legacy (for txid) — slice without re-serialization
+    if is_segwit:
+        # version(4) + inputs_outputs + locktime(4)
+        # inputs_start is right after the marker+flag
+        raw_legacy = data[start:start+4] + data[inputs_start:after_outputs_pos] + data[end-4:end]
+    else:
+        raw_legacy = raw_full
+
+    return Transaction(
+        version=version,
+        inputs=inputs,
+        outputs=outputs,
+        locktime=locktime,
+        is_segwit=is_segwit,
+        raw_legacy=raw_legacy,
+        raw_full=raw_full,
+    ), end
 
 
 # ── Block file parser ─────────────────────────────────────────────────────────
@@ -160,42 +290,42 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
         raise ChainLensError("FILE_NOT_FOUND", f"Cannot read blk file: {e}") from e
 
     data = _xor_decode_fast(raw, xor_key)
-    r = ByteReader(data, "blk_file")
-
+    pos = 0
+    data_len = len(data)
     blocks: list[ParsedBlock] = []
 
-    while not r.is_exhausted():
-        # Skip zero-padding between blocks (Bitcoin Core zero-fills unused space)
-        if r.remaining < 8:
+    while pos < data_len:
+        # Need at least 8 bytes for magic + size
+        if data_len - pos < 8:
             break
 
-        # Peek at magic
-        magic = struct.unpack_from('<I', r.peek(4), 0)[0]
+        magic = _STRUCT_I4_unpack_from(data, pos)[0]
         if magic == 0:
             # Zero padding — skip 1 byte and try again
-            r.skip(1)
+            pos += 1
             continue
 
         if magic != MAINNET_MAGIC:
             raise ChainLensError(
                 "INVALID_BLOCK",
-                f"Unexpected magic number: 0x{magic:08x} at offset {r.pos} (expected 0x{MAINNET_MAGIC:08x})",
+                f"Unexpected magic number: 0x{magic:08x} at offset {pos} (expected 0x{MAINNET_MAGIC:08x})",
             )
 
-        r.skip(4)  # consume magic
-        block_size = r.read_u32_le()
+        pos += 4  # consume magic
+        block_size = _STRUCT_I4_unpack_from(data, pos)[0]
+        pos += 4  # consume size
 
-        if r.remaining < block_size:
+        if data_len - pos < block_size:
             raise ChainLensError(
                 "TRUNCATED_DATA",
-                f"Block at offset {r.pos} claims size {block_size} but only {r.remaining} bytes remain",
+                f"Block at offset {pos} claims size {block_size} but only {data_len - pos} bytes remain",
             )
 
-        block_data = r.read(block_size)
-        br = ByteReader(block_data, "block")
+        block_data = data[pos:pos + block_size]
+        pos += block_size
 
         try:
-            block = _parse_single_block(br)
+            block = _parse_single_block(block_data)
             blocks.append(block)
         except ChainLensError:
             raise
@@ -205,16 +335,18 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
     return blocks
 
 
-def _parse_single_block(r: ByteReader) -> ParsedBlock:
-    """Parse one block from a ByteReader positioned at the block header."""
+def _parse_single_block(block_data: bytes) -> ParsedBlock:
+    """Parse one block from raw bytes."""
+    r = ByteReader(block_data, "block")
     header = _parse_block_header(r)
-    tx_count = r.read_varint()
-    transactions: list[Transaction] = []
 
+    # Read tx count then parse all txs with our fast single-pass parser
+    tx_count = r.read_varint()
+    pos = r.pos  # current position after header+varint
+
+    transactions: list[Transaction] = []
     for _ in range(tx_count):
-        # Capture start position, then parse transaction directly from slice
-        start = r.pos
-        tx = _skip_and_parse_tx(r)
+        tx, pos = _parse_tx_fast(block_data, pos)
         transactions.append(tx)
 
     # Compute merkle root from transaction txids
@@ -226,53 +358,3 @@ def _parse_single_block(r: ByteReader) -> ParsedBlock:
         transactions=transactions,
         computed_merkle_root=computed_root,
     )
-
-
-def _skip_and_parse_tx(r: ByteReader) -> Transaction:
-    """
-    Parse a single transaction directly from the ByteReader.
-    Instead of skipping then re-parsing, we capture the start position,
-    skip to find the end, then parse the captured slice once.
-    """
-    start = r.snapshot()
-
-    # Version
-    r.skip(4)
-
-    # SegWit detection
-    peek = r.peek(1)[0]
-    is_segwit = False
-    if peek == 0x00:
-        r.skip(2)  # marker + flag
-        is_segwit = True
-
-    # Inputs
-    in_count = r.read_varint()
-    for _ in range(in_count):
-        r.skip(32)  # txid
-        r.skip(4)   # vout
-        ss_len = r.read_varint()
-        r.skip(ss_len)  # script_sig
-        r.skip(4)   # sequence
-
-    # Outputs
-    out_count = r.read_varint()
-    for _ in range(out_count):
-        r.skip(8)   # value
-        spk_len = r.read_varint()
-        r.skip(spk_len)  # script_pubkey
-
-    # Witness
-    if is_segwit:
-        for _ in range(in_count):
-            item_count = r.read_varint()
-            for _ in range(item_count):
-                item_len = r.read_varint()
-                r.skip(item_len)
-
-    # Locktime
-    r.skip(4)
-
-    # Now parse the slice we just consumed
-    raw_tx = r.slice_from(start)
-    return parse_transaction_bytes(raw_tx)

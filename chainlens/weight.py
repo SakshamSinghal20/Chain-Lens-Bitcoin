@@ -17,7 +17,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from .tx_parser import Transaction
-from .varint import encode_varint
 
 
 @dataclass
@@ -27,6 +26,17 @@ class WeightInfo:
     vbytes: int             # virtual bytes = ceil(weight/4)
     witness_bytes: int      # bytes in witness section (including marker+flag)
     non_witness_bytes: int  # bytes NOT in witness section
+
+
+def _varint_len(n: int) -> int:
+    """Inline varint size in bytes — avoids encode_varint overhead."""
+    if n < 0xFD:
+        return 1
+    elif n <= 0xFFFF:
+        return 3
+    elif n <= 0xFFFFFFFF:
+        return 5
+    return 9
 
 
 def compute_weight(tx: Transaction) -> WeightInfo:
@@ -50,16 +60,21 @@ def compute_weight(tx: Transaction) -> WeightInfo:
 
     # Witness bytes = 2 (marker+flag) + all witness stack serializations
     witness_bytes = 2  # marker (0x00) + flag (0x01)
+    _vl = _varint_len  # cache local
     for inp in tx.inputs:
+        items = inp.witness
+        n_items = len(items)
         # varint: number of witness items
-        witness_bytes += len(encode_varint(len(inp.witness)))
-        for item in inp.witness:
-            # varint: item length + item data
-            witness_bytes += len(encode_varint(len(item))) + len(item)
+        witness_bytes += _vl(n_items)
+        if n_items:
+            for item in items:
+                item_len = len(item)
+                # varint: item length + item data
+                witness_bytes += _vl(item_len) + item_len
 
     non_witness_bytes = full_size - witness_bytes
-    weight = non_witness_bytes * 4 + witness_bytes * 1
-    vbytes = math.ceil(weight / 4)
+    weight = non_witness_bytes * 4 + witness_bytes
+    vbytes = (weight + 3) >> 2  # ceil(weight/4) via bit shift
 
     return WeightInfo(
         size_bytes=full_size,

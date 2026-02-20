@@ -270,26 +270,69 @@ def _build_block_report(block: ParsedBlock, undo_block: Optional[UndoBlock]) -> 
     total_weight_units = 0
     script_type_counts: dict[str, int] = {}
 
-    # Pre-compute weight for all transactions at once (avoid per-tx overhead)
-    from .varint import encode_varint as _encode_varint
+    # Cache module-level functions as locals for hot loop
+    _cos = classify_output_script
+    _afc = address_from_classification
+    _cw = compute_weight
 
     for tx_idx, tx in enumerate(txs):
         is_coinbase = (tx_idx == 0)
 
         # Compute weight ONCE per tx
-        w = compute_weight(tx)
+        w = _cw(tx)
         total_weight_units += w.weight
 
-        # Count script types in outputs (inline classification)
-        for out in tx.outputs:
-            st = _classify_output_type_fast(out.script_pubkey)
-            script_type_counts[st] = script_type_counts.get(st, 0) + 1
-
         if is_coinbase:
-            report = _build_block_tx_report_light(tx, w, is_coinbase=True)
+            # Compute txid once — avoids calling double_sha256 twice
+            txid_hex = tx.txid[::-1].hex()
+            # For coinbase, classify outputs for summary AND build report in one pass
+            vout_entries = []
+            total_out_sats = 0
+            for i, out in enumerate(tx.outputs):
+                cls = _cos(out.script_pubkey)
+                st = cls.script_type
+                script_type_counts[st] = script_type_counts.get(st, 0) + 1
+                total_out_sats += out.value
+                vout_entries.append({
+                    "n": i,
+                    "value_sats": out.value,
+                    "script_pubkey_hex": out.script_pubkey.hex(),
+                    "script_type": st,
+                    "address": _afc(cls, "mainnet"),
+                })
+            vin_entries = []
+            for inp in tx.inputs:
+                vin_entries.append({
+                    "txid": inp.txid[::-1].hex(),
+                    "vout": inp.vout,
+                    "sequence": inp.sequence,
+                    "script_sig_hex": inp.script_sig.hex(),
+                    "witness": [wi.hex() for wi in inp.witness],
+                    "script_type": "coinbase",
+                    "address": None,
+                    "prevout": {"value_sats": 0, "script_pubkey_hex": ""},
+                })
+            report = {
+                "ok": True,
+                "txid": txid_hex,
+                "version": tx.version,
+                "locktime": tx.locktime,
+                "size_bytes": w.size_bytes,
+                "weight": w.weight,
+                "vbytes": w.vbytes,
+                "segwit": tx.is_segwit,
+                "total_input_sats": 0,
+                "total_output_sats": total_out_sats,
+                "fee_sats": 0,
+                "fee_rate_sat_vb": 0,
+                "vin": vin_entries,
+                "vout": vout_entries,
+            }
+
         elif undo_block and (tx_idx - 1) < len(undo_block.txs):
+            # Has undo data — build full report; classify outputs once inside that function
             undo_tx = undo_block.txs[tx_idx - 1]
-            # Build prevouts list from undo data
+            # Build prevouts list from undo data (undo stores script as hex already)
             prevouts = []
             for inp_idx, inp in enumerate(tx.inputs):
                 if inp_idx < len(undo_tx.prevouts):
@@ -301,12 +344,63 @@ def _build_block_report(block: ParsedBlock, undo_block: Optional[UndoBlock]) -> 
                         "script_pubkey_hex": up.script_pubkey_hex,
                     })
             try:
-                report = _build_block_tx_report_with_prevouts(tx, prevouts, w)
+                report, out_type_counts = _build_block_tx_report_with_prevouts(tx, prevouts, w)
+                # Merge output type counts from the report builder
+                for st, cnt in out_type_counts.items():
+                    script_type_counts[st] = script_type_counts.get(st, 0) + cnt
                 total_fees += report.get("fee_sats", 0) or 0
             except ChainLensError as e:
                 report = e.to_dict()
+                # Fallback count
+                for out in tx.outputs:
+                    st = _classify_output_type_fast(out.script_pubkey)
+                    script_type_counts[st] = script_type_counts.get(st, 0) + 1
+
         else:
-            report = _build_block_tx_report_light(tx, w, is_coinbase=False)
+            # No undo data: compute txid once, single-pass classify+count+build
+            txid_hex = tx.txid[::-1].hex()
+            vout_entries = []
+            total_out_sats = 0
+            for i, out in enumerate(tx.outputs):
+                cls = _cos(out.script_pubkey)
+                st = cls.script_type
+                script_type_counts[st] = script_type_counts.get(st, 0) + 1
+                total_out_sats += out.value
+                vout_entries.append({
+                    "n": i,
+                    "value_sats": out.value,
+                    "script_pubkey_hex": out.script_pubkey.hex(),
+                    "script_type": st,
+                    "address": _afc(cls, "mainnet"),
+                })
+            vin_entries = []
+            for inp in tx.inputs:
+                vin_entries.append({
+                    "txid": inp.txid[::-1].hex(),
+                    "vout": inp.vout,
+                    "sequence": inp.sequence,
+                    "script_sig_hex": inp.script_sig.hex(),
+                    "witness": [wi.hex() for wi in inp.witness],
+                    "script_type": "unknown",
+                    "address": None,
+                    "prevout": None,
+                })
+            report = {
+                "ok": True,
+                "txid": txid_hex,
+                "version": tx.version,
+                "locktime": tx.locktime,
+                "size_bytes": w.size_bytes,
+                "weight": w.weight,
+                "vbytes": w.vbytes,
+                "segwit": tx.is_segwit,
+                "total_input_sats": None,
+                "total_output_sats": total_out_sats,
+                "fee_sats": None,
+                "fee_rate_sat_vb": None,
+                "vin": vin_entries,
+                "vout": vout_entries,
+            }
 
         tx_reports.append(report)
 
@@ -359,18 +453,35 @@ def _classify_output_type_fast(script: bytes) -> str:
     return "unknown"
 
 
-def _build_block_tx_report_with_prevouts(tx: Transaction, prevouts: list[dict], w) -> dict:
+def _build_block_tx_report_with_prevouts(
+    tx: Transaction,
+    prevouts: list[dict],
+    w,
+) -> tuple[dict, dict]:
     """Build a lightweight tx report for block mode, with prevout/fee data.
-    
+
+    Returns (report_dict, output_type_counts) so the caller can accumulate
+    script_type_summary without a separate classify pass.
+
     Accepts pre-computed WeightInfo to avoid redundant weight computation.
     """
     total_in = sum(int(p["value_sats"]) for p in prevouts)
-    total_out = sum(o.value for o in tx.outputs)
-    fee_sats = total_in - total_out
-    fee_rate = round(fee_sats / w.vbytes, 2) if w.vbytes else 0.0
+    total_out = 0
+    fee_sats: int
+    fee_rate: float
 
-    # Lightweight vin - minimal data
+    # Cache locals for hot loop
+    _cos = classify_output_script
+    _afc = address_from_classification
+    _ci  = classify_input
+    _htb = hex_to_bytes
+
+    # Compute txid once
+    txid_hex = tx.txid[::-1].hex()
+
+    # Lightweight vin
     vin = []
+    n_prevouts = len(prevouts)
     for i, inp in enumerate(tx.inputs):
         entry: dict = {
             "txid": inp.txid[::-1].hex(),
@@ -379,14 +490,14 @@ def _build_block_tx_report_with_prevouts(tx: Transaction, prevouts: list[dict], 
             "script_sig_hex": inp.script_sig.hex(),
             "witness": [wi.hex() for wi in inp.witness],
         }
-        # Add prevout info if available
-        if i < len(prevouts):
+        if i < n_prevouts:
             po = prevouts[i]
-            prevout_script = hex_to_bytes(po["script_pubkey_hex"])
-            prevout_cls = classify_output_script(prevout_script)
-            spend_type = classify_input(inp.script_sig, inp.witness, prevout_cls.script_type)
-            entry["script_type"] = spend_type
-            entry["address"] = address_from_classification(prevout_cls, "mainnet")
+            # script_pubkey_hex from undo data is already a hex string;
+            # bytes.fromhex is faster than our hex_to_bytes wrapper
+            prevout_script = bytes.fromhex(po["script_pubkey_hex"])
+            prevout_cls = _cos(prevout_script)
+            entry["script_type"] = _ci(inp.script_sig, inp.witness, prevout_cls.script_type)
+            entry["address"] = _afc(prevout_cls, "mainnet")
             entry["prevout"] = {
                 "value_sats": int(po["value_sats"]),
                 "script_pubkey_hex": po["script_pubkey_hex"],
@@ -397,22 +508,28 @@ def _build_block_tx_report_with_prevouts(tx: Transaction, prevouts: list[dict], 
             entry["prevout"] = None
         vin.append(entry)
 
-    # Lightweight vout — classify once, derive address from classification
+    # Lightweight vout — classify once, derive address, accumulate type counts
     vout = []
+    out_type_counts: dict[str, int] = {}
     for i, out in enumerate(tx.outputs):
-        cls = classify_output_script(out.script_pubkey)
-        entry = {
+        cls = _cos(out.script_pubkey)
+        st = cls.script_type
+        out_type_counts[st] = out_type_counts.get(st, 0) + 1
+        total_out += out.value
+        vout.append({
             "n": i,
             "value_sats": out.value,
             "script_pubkey_hex": out.script_pubkey.hex(),
-            "script_type": cls.script_type,
-            "address": address_from_classification(cls, "mainnet"),
-        }
-        vout.append(entry)
+            "script_type": st,
+            "address": _afc(cls, "mainnet"),
+        })
 
-    return {
+    fee_sats = total_in - total_out
+    fee_rate = round(fee_sats / w.vbytes, 2) if w.vbytes else 0.0
+
+    report = {
         "ok": True,
-        "txid": tx.txid[::-1].hex(),
+        "txid": txid_hex,
         "version": tx.version,
         "locktime": tx.locktime,
         "size_bytes": w.size_bytes,
@@ -426,6 +543,7 @@ def _build_block_tx_report_with_prevouts(tx: Transaction, prevouts: list[dict], 
         "vin": vin,
         "vout": vout,
     }
+    return report, out_type_counts
 
 
 def _build_block_tx_report_light(tx: Transaction, w, is_coinbase: bool = False) -> dict:
@@ -437,6 +555,7 @@ def _build_block_tx_report_light(tx: Transaction, w, is_coinbase: bool = False) 
 
     # Minimal vin
     vin = []
+    script_type_str = "coinbase" if is_coinbase else "unknown"
     for inp in tx.inputs:
         entry = {
             "txid": inp.txid[::-1].hex(),
@@ -444,7 +563,7 @@ def _build_block_tx_report_light(tx: Transaction, w, is_coinbase: bool = False) 
             "sequence": inp.sequence,
             "script_sig_hex": inp.script_sig.hex(),
             "witness": [wi.hex() for wi in inp.witness],
-            "script_type": "coinbase" if is_coinbase else "unknown",
+            "script_type": script_type_str,
             "address": None,
         }
         if is_coinbase:

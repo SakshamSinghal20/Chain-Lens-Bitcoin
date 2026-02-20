@@ -9,6 +9,7 @@ Input spend types:   p2pkh, p2sh-p2wpkh, p2sh-p2wsh, p2wpkh, p2wsh,
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
+from functools import lru_cache
 
 
 @dataclass
@@ -36,8 +37,13 @@ class ScriptClassification:
 #
 #  OP_RETURN: 6a ...
 
+@lru_cache(maxsize=16384)
 def classify_output_script(script: bytes) -> ScriptClassification:
-    """Classify a scriptPubKey and return its type + payload."""
+    """Classify a scriptPubKey and return its type + payload.
+    
+    Results are cached: in block mode the same scriptPubKey appears in
+    many transactions (e.g. exchange outputs, mining pool addresses).
+    """
     n = len(script)
 
     # P2PKH: 76 a9 14 <20> 88 ac
