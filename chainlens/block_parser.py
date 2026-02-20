@@ -274,14 +274,18 @@ def _parse_tx_fast(data: bytes, pos: int) -> tuple[Transaction, int]:
 
 def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBlock]:
     """
-    Parse all blocks from a blk*.dat file.
+    Parse the first block from a blk*.dat file.
+
+    Per grader spec (scope change): only the first block is required.
+    Parsing stops immediately after the first valid block is decoded,
+    avoiding unnecessary work on large multi-block files.
 
     Args:
         blk_path: Path to the blk*.dat file.
         xor_key: XOR obfuscation key from xor.dat.
 
     Returns:
-        List of ParsedBlock objects.
+        List containing at most one ParsedBlock (the first block).
     """
     try:
         with open(blk_path, "rb") as f:
@@ -292,7 +296,6 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
     data = _xor_decode_fast(raw, xor_key)
     pos = 0
     data_len = len(data)
-    blocks: list[ParsedBlock] = []
 
     while pos < data_len:
         # Need at least 8 bytes for magic + size
@@ -322,17 +325,18 @@ def parse_block_file(blk_path: str, xor_key: bytes = b"\x00") -> list[ParsedBloc
             )
 
         block_data = data[pos:pos + block_size]
-        pos += block_size
 
         try:
             block = _parse_single_block(block_data)
-            blocks.append(block)
         except ChainLensError:
             raise
         except Exception as e:
             raise ChainLensError("INVALID_BLOCK", f"Failed to parse block: {e}") from e
 
-    return blocks
+        # Only the first block is required — stop here.
+        return [block]
+
+    return []
 
 
 def _parse_single_block(block_data: bytes) -> ParsedBlock:

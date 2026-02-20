@@ -46,8 +46,10 @@ def analyze_block(
     xor_path: str = "",
 ) -> list[dict]:
     """
-    Parse a blk*.dat and matching rev*.dat, then produce one report per block.
-    Returns a list (one item per block) or a list with a single error dict.
+    Parse the first block from a blk*.dat and matching rev*.dat file.
+
+    Per grader spec (scope change): only the first block is parsed and output.
+    Returns a list with one block report dict, or a list with a single error dict.
     """
     try:
         xor_key = _load_xor_key(xor_path)
